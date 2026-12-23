@@ -19,6 +19,31 @@ from signalwire.core.function_result import SwaigFunctionResult
 from signalwire.rest import RestClient
 from tmdb_client import TMDBClient
 
+
+def spoken_result(response):
+    """A tool result after which the model must answer in words.
+
+    Without it the model may call another function straight after a result,
+    and some models chain on with nobody speaking: open a title from a list
+    the caller hasn't picked from, fetch its cast, move to another screen.
+    back_to_back_functions(False) sends the next request with tool_choice
+    "none", so every result is followed by speech and the next function
+    waits for the caller.
+    """
+    return SwaigFunctionResult(response).back_to_back_functions(False)
+
+
+def lookup_result(response):
+    """A search result the model may act on once before it speaks.
+
+    "Tell me about Inception" is a search followed by get_movie_details on
+    the match, with nothing for the caller to say in between, and a search
+    that found nothing is retried with fewer words. True allows that one
+    follow-up call; the next spoken_result turns chaining off again.
+    """
+    return SwaigFunctionResult(response).back_to_back_functions(True)
+
+
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
@@ -635,7 +660,7 @@ class MovieAgent(AgentBase):
                 "get_trending", "get_trending_tv", "get_movies_by_genre",
                 "get_now_playing", "discover_content", "clear_display"
             ]) \
-            .set_valid_steps(["browsing", "movie_details", "tv_details", "person_details"])
+            .set_valid_steps([])
         
         # BROWSING STATE - After search results
         default_context.add_step("browsing") \
@@ -656,7 +681,7 @@ class MovieAgent(AgentBase):
                 "get_movies_by_genre", "discover_content", "clear_display",
                 "add_to_watchlist"
             ]) \
-            .set_valid_steps(["movie_details", "tv_details", "person_details", "greeting"])
+            .set_valid_steps([])
         
         # MOVIE DETAILS STATE - Viewing specific movie
         default_context.add_step("movie_details") \
@@ -674,7 +699,7 @@ class MovieAgent(AgentBase):
                 "add_to_watchlist", "search_movie", "search_person",
                 "clear_display"
             ]) \
-            .set_valid_steps(["browsing", "person_details", "greeting"])
+            .set_valid_steps([])
         
         # TV DETAILS STATE - Viewing specific TV show
         default_context.add_step("tv_details") \
@@ -693,7 +718,7 @@ class MovieAgent(AgentBase):
                 "get_videos", "add_to_watchlist", "search_movie", "search_tv",
                 "search_person", "clear_display"
             ]) \
-            .set_valid_steps(["browsing", "person_details", "greeting"])
+            .set_valid_steps([])
         
         # PERSON DETAILS STATE - Viewing actor/director
         default_context.add_step("person_details") \
@@ -710,7 +735,7 @@ class MovieAgent(AgentBase):
                 "get_movie_details", "search_movie", "search_person",
                 "clear_display"
             ]) \
-            .set_valid_steps(["movie_details", "browsing", "greeting"])
+            .set_valid_steps([])
         
         # Agent prompts
         self.prompt_add_section(
@@ -747,7 +772,10 @@ class MovieAgent(AgentBase):
             "- Check self.last_search_info to get the correct ID\n"
             "- When presenting results, show title/name and year only\n" 
             "- If search returns no results, try searching with fewer words\n"
-            "- Clear the display before showing new content\n"
+            "- After a search, open a title's details straight away only when the user named "
+            "that title; otherwise read out the top matches and let them choose\n"
+            "- Call clear_display only when the user asks to clear the screen or start over; "
+            "new results replace what is on screen by themselves\n"
             "- Mention what else is available (seasons for TV, trailers for movies), but "
             "wait to be asked before playing anything\n"
             "- When user asks for content with filters (year, genre, rating), use discover_content\n"
@@ -783,7 +811,7 @@ class MovieAgent(AgentBase):
             logger.info(f"search_movie called with query: '{query}'")
             
             if not query:
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="Please provide a movie title to search for."
                 )
             
@@ -835,7 +863,7 @@ class MovieAgent(AgentBase):
                         logger.info(f"Filtered to {len(filtered_results)} results for year {year_filter}")
                     
                     if not filtered_results:
-                        return SwaigFunctionResult(
+                        return spoken_result(
                             response=f"I couldn't find '{search_query}' from {year_filter}. "
                             f"Try searching without the year or check if the year is correct."
                         )
@@ -868,14 +896,14 @@ class MovieAgent(AgentBase):
                     # Log the mapping so we can debug
                     logger.info(f"Search mapping: {self.last_search_info}")
                     
-                    result = SwaigFunctionResult(
+                    result = lookup_result(
                         response=f"I found {len(filtered_results)} movies matching '{search_query}'"
                         f"{f' from {year_filter}' if year_filter else ''}. "
                         f"Here are the results:\n{chr(10).join(movie_descriptions)}\n"
                         f"Which movie would you like to know more about?"
                     )
                 else:
-                    result = SwaigFunctionResult(
+                    result = lookup_result(
                         response=f"I couldn't find any movies matching '{query}'. "
                         f"Try searching with a different title or let me show you trending movies."
                     )
@@ -894,7 +922,7 @@ class MovieAgent(AgentBase):
                 return result
             except Exception as e:
                 logger.error(f"Error searching movies: {e}")
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="I encountered an error searching for movies. Please try again."
                 )
         
@@ -1051,7 +1079,7 @@ class MovieAgent(AgentBase):
                             logger.info(f"No good match, using first result: {search_results['results'][0]['title']}")
             
             if not movie_id:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="Please specify which movie you'd like details about."
                 )
                 return result
@@ -1090,7 +1118,7 @@ class MovieAgent(AgentBase):
                 
                 response += f"You can ask me to {', or '.join(options)}."
                 
-                result = SwaigFunctionResult(response=response)
+                result = spoken_result(response=response)
                 
                 # Get watch provider information and add to details
                 try:
@@ -1118,7 +1146,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error getting movie details: {e}")
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="I couldn't fetch the movie details. Please try again."
                 )
                 return result
@@ -1160,7 +1188,7 @@ class MovieAgent(AgentBase):
                     content_type = "tv"
                     content_id = content_id or self.current_tv_id
                 else:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         response="Please select a movie or TV show first to see its cast and crew."
                     )
             else:
@@ -1170,7 +1198,7 @@ class MovieAgent(AgentBase):
                     content_id = content_id or self.current_tv_id
             
             if not content_id:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response=f"Please select a {'movie' if content_type == 'movie' else 'TV show'} first to see its cast and crew."
                 )
                 return result
@@ -1246,7 +1274,7 @@ class MovieAgent(AgentBase):
                 
                 logger.info(f"Cast mapping: {self.last_person_search_info}")
                 
-                result = SwaigFunctionResult(response=response)
+                result = spoken_result(response=response)
                 
                 # Check if this is a different movie/show than what's currently displayed
                 # If so, send full details instead of just cast
@@ -1284,7 +1312,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error getting cast/crew: {e}")
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="I couldn't fetch the cast information. Please try again."
                 )
                 return result
@@ -1332,7 +1360,7 @@ class MovieAgent(AgentBase):
                     response += f":\n{chr(10).join(movie_list)}\n"
                     response += "Which movie would you like to know more about?"
                     
-                    result = SwaigFunctionResult(response=response)
+                    result = spoken_result(response=response)
                     
                     # Send event to frontend
                     result.swml_user_event({
@@ -1345,13 +1373,13 @@ class MovieAgent(AgentBase):
                     
                     return result
                 else:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         response="I couldn't find any movies currently playing in theaters. Try checking trending movies instead."
                     )
                     
             except Exception as e:
                 logger.error(f"Error getting now playing: {e}")
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="I had trouble getting current theater listings. Let me show you trending movies instead."
                 )
         
@@ -1392,7 +1420,7 @@ class MovieAgent(AgentBase):
                     content_type = "tv"
                     content_id = content_id or self.current_tv_id
                 else:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         response="Please select a movie or TV show first to find similar content."
                     )
             else:
@@ -1402,7 +1430,7 @@ class MovieAgent(AgentBase):
                     content_id = content_id or self.current_tv_id
             
             if not content_id:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response=f"Please select a {'movie' if content_type == 'movie' else 'TV show'} first to find similar ones."
                 )
                 return result
@@ -1478,7 +1506,7 @@ class MovieAgent(AgentBase):
                 else:
                     response = f"I couldn't find similar {'movies' if content_type == 'movie' else 'TV shows'} for this title."
                 
-                result = SwaigFunctionResult(response=response)
+                result = spoken_result(response=response)
                 
                 # Send event to frontend
                 result.swml_user_event({
@@ -1494,7 +1522,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error getting similar content: {e}")
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="I couldn't fetch similar content. Please try again."
                 )
                 return result
@@ -1536,7 +1564,7 @@ class MovieAgent(AgentBase):
             # rather than trusted to the tool description.
             if not caller_asked_for_video(raw_data):
                 logger.info("get_videos called without a caller request; not playing")
-                return SwaigFunctionResult(
+                return spoken_result(
                     response=("Do not play a video now - the caller has not asked for one. "
                               "Carry on with what you were saying, and mention a trailer is "
                               "available if it is worth offering.")
@@ -1565,7 +1593,7 @@ class MovieAgent(AgentBase):
                     content_type = "tv"
                     content_id = content_id or self.current_tv_id
                 else:
-                    return SwaigFunctionResult(
+                    return spoken_result(
                         response="Please select a movie or TV show first to see its videos."
                     )
             else:
@@ -1575,7 +1603,7 @@ class MovieAgent(AgentBase):
                     content_id = content_id or self.current_tv_id
             
             if not content_id:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response=f"Please select a {'movie' if content_type == 'movie' else 'TV show'} first to see its videos."
                 )
                 return result
@@ -1628,7 +1656,7 @@ class MovieAgent(AgentBase):
                         response = "Playing it now."
 
                         # Send single video
-                        result = SwaigFunctionResult(response=response)
+                        result = spoken_result(response=response)
                         result.swml_user_event({
                             "type": "video_available",
                             "data": {"video": video, "all_videos": filtered_videos}
@@ -1662,7 +1690,7 @@ class MovieAgent(AgentBase):
                         response += "\nThe first one is playing now. Would you like to see a different one?"
                         
                         # Send all videos, play first
-                        result = SwaigFunctionResult(response=response)
+                        result = spoken_result(response=response)
                         result.swml_user_event({
                             "type": "videos_available",
                             "data": {"videos": filtered_videos, "playing": filtered_videos[0]}
@@ -1681,13 +1709,13 @@ class MovieAgent(AgentBase):
                                 response += f" However, I found: {', '.join(available_types).lower()}. "
                                 response += "Would you like to see those instead?"
                     
-                    result = SwaigFunctionResult(response=response)
+                    result = spoken_result(response=response)
                 
                 return result
                     
             except Exception as e:
                 logger.error(f"Error getting videos: {e}")
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="I couldn't fetch the videos. Please try again."
                 )
                 return result
@@ -1765,7 +1793,7 @@ class MovieAgent(AgentBase):
                     
                     response += f"I'm showing all {total_movies} movies on your screen."
                     
-                    result = SwaigFunctionResult(response=response)
+                    result = spoken_result(response=response)
                     
                     # Send event to frontend
                     result.swml_user_event({
@@ -1803,7 +1831,7 @@ class MovieAgent(AgentBase):
                                 response += f"They've appeared in {total_movies} movies. "
                             response += f"I'm displaying their complete filmography on your screen."
                             
-                            result = SwaigFunctionResult(response=response)
+                            result = spoken_result(response=response)
                             
                             # Send person details event
                             result.swml_user_event({
@@ -1848,7 +1876,7 @@ class MovieAgent(AgentBase):
                             response += "\n".join(person_descriptions) + "\n"
                             response += "Which person would you like to know more about?"
                             
-                            result = SwaigFunctionResult(response=response)
+                            result = spoken_result(response=response)
                             
                             # Send search results event
                             result.swml_user_event({
@@ -1857,19 +1885,19 @@ class MovieAgent(AgentBase):
                             })
                     else:
                         response = f"I couldn't find anyone matching '{query}'."
-                        result = SwaigFunctionResult(response=response)
+                        result = spoken_result(response=response)
                     
                     return result
                     
                 else:
-                    result = SwaigFunctionResult(
+                    result = spoken_result(
                         response="Please provide a name to search for."
                     )
                     return result
                     
             except Exception as e:
                 logger.error(f"Error searching person: {e}")
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="I couldn't search for that person. Please try again."
                 )
                 return result
@@ -1922,7 +1950,7 @@ class MovieAgent(AgentBase):
                 response += "\n".join(movie_list) + "\n"
                 response += "They're all displayed on your screen. Which one interests you?"
                 
-                result = SwaigFunctionResult(response=response)
+                result = spoken_result(response=response)
                 
                 # Send event to frontend (frontend will clear display when handling this)
                 event_data = {
@@ -1939,7 +1967,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error getting trending: {e}")
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="I couldn't fetch trending movies. Please try again."
                 )
         
@@ -1962,7 +1990,7 @@ class MovieAgent(AgentBase):
             logger.info(f"get_movies_by_genre called with genre_name='{genre_name}'")
             
             if not genre_name:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="Please specify a genre like action, comedy, horror, or drama."
                 )
                 return result
@@ -1974,7 +2002,7 @@ class MovieAgent(AgentBase):
                 
                 if genre_name not in genres:
                     available = ", ".join(list(genres.keys())[:24])
-                    result = SwaigFunctionResult(
+                    result = spoken_result(
                         response=f"I don't recognize '{genre_name}'. "
                         f"Try genres like: {available}"
                     )
@@ -2009,7 +2037,7 @@ class MovieAgent(AgentBase):
                 response += "\n".join(movie_list) + "\n"
                 response += "Which movie would you like to explore?"
                 
-                result = SwaigFunctionResult(response=response)
+                result = spoken_result(response=response)
                 
                 # Send event to frontend
                 result.swml_user_event({
@@ -2027,7 +2055,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error getting movies by genre: {e}")
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="I couldn't fetch movies for that genre. Please try again."
                 )
                 return result
@@ -2037,7 +2065,7 @@ class MovieAgent(AgentBase):
             movie_id = args.get("movie_id", self.current_movie_id)
             
             if not movie_id:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="Please select a movie to add to your watchlist."
                 )
                 return result
@@ -2045,7 +2073,7 @@ class MovieAgent(AgentBase):
             try:
                 # Check if already in watchlist
                 if any(m["id"] == movie_id for m in self.watchlist):
-                    result = SwaigFunctionResult(
+                    result = spoken_result(
                         response="This movie is already in your watchlist."
                     )
                     return result
@@ -2059,7 +2087,7 @@ class MovieAgent(AgentBase):
                     "poster_path": details["poster_path"]
                 })
                 
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response=f"I've added '{details['title']}' to your watchlist. "
                     f"You now have {len(self.watchlist)} movies saved."
                 )
@@ -2074,7 +2102,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error adding to watchlist: {e}")
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="I couldn't add that movie to your watchlist. Please try again."
                 )
                 return result
@@ -2095,7 +2123,7 @@ class MovieAgent(AgentBase):
             self.current_person_id = None
             self.current_tv_id = None
             
-            result = SwaigFunctionResult(
+            result = spoken_result(
                 response="I've cleared the display. What would you like to search for next?"
             )
             
@@ -2131,7 +2159,7 @@ class MovieAgent(AgentBase):
             logger.info(f"search_tv called with query: '{query}'")
             
             if not query:
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="Please provide a TV show title to search for."
                 )
             
@@ -2164,13 +2192,13 @@ class MovieAgent(AgentBase):
                     
                     logger.info(f"TV search mapping: {self.last_search_info}")
                     
-                    result = SwaigFunctionResult(
+                    result = lookup_result(
                         response=f"I found {len(results['results'])} TV shows matching '{query}'. "
                         f"Here are the results:\n{chr(10).join(show_descriptions)}\n"
                         f"Which show would you like to know more about?"
                     )
                 else:
-                    result = SwaigFunctionResult(
+                    result = lookup_result(
                         response=f"I couldn't find any TV shows matching '{query}'. "
                         f"Try searching with a different title or let me show you trending TV shows."
                     )
@@ -2189,7 +2217,7 @@ class MovieAgent(AgentBase):
                 return result
             except Exception as e:
                 logger.error(f"Error searching TV shows: {e}")
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="I encountered an error searching for TV shows. Please try again."
                 )
         
@@ -2245,7 +2273,7 @@ class MovieAgent(AgentBase):
                     logger.info(f"Using first search result: ID {tv_id}")
             
             if not tv_id:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="Please specify which TV show you'd like details about."
                 )
                 return result
@@ -2293,7 +2321,7 @@ class MovieAgent(AgentBase):
                 
                 response += f"You can {', or '.join(options)}."
                 
-                result = SwaigFunctionResult(response=response)
+                result = spoken_result(response=response)
                 
                 # Send event to frontend with all details
                 event_data = {
@@ -2312,7 +2340,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error getting TV show details: {e}")
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="I couldn't fetch the TV show details. Please try again."
                 )
                 return result
@@ -2340,7 +2368,7 @@ class MovieAgent(AgentBase):
             season_number = args.get("season_number")
             
             if not tv_id:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="Please select a TV show first to see its seasons."
                 )
                 return result
@@ -2369,7 +2397,7 @@ class MovieAgent(AgentBase):
                 
                 response += "I'm showing the full episode list on your screen."
                 
-                result = SwaigFunctionResult(response=response)
+                result = spoken_result(response=response)
                 
                 # Send event to frontend
                 result.swml_user_event({
@@ -2381,7 +2409,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error getting season details: {e}")
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     response="I couldn't fetch the season details. Please try again."
                 )
                 return result
@@ -2405,7 +2433,7 @@ class MovieAgent(AgentBase):
             logger.info(f"multi_search called with query: '{query}'")
             
             if not query:
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="Please provide something to search for."
                 )
             
@@ -2489,9 +2517,9 @@ class MovieAgent(AgentBase):
                     
                     logger.info(f"Multi-search mapping: {self.last_search_info}")
                     
-                    result = SwaigFunctionResult(response=response)
+                    result = lookup_result(response=response)
                 else:
-                    result = SwaigFunctionResult(
+                    result = lookup_result(
                         response=f"I couldn't find anything matching '{query}'. Try a different search term."
                     )
                 
@@ -2507,7 +2535,7 @@ class MovieAgent(AgentBase):
                 return result
             except Exception as e:
                 logger.error(f"Error in multi-search: {e}")
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="I encountered an error searching. Please try again."
                 )
         
@@ -2655,7 +2683,7 @@ class MovieAgent(AgentBase):
                     response += "\n".join(item_list)
                     response += "\n\nWhich one would you like to explore?"
                     
-                    result = SwaigFunctionResult(response=response)
+                    result = spoken_result(response=response)
                     
                     # Send event to frontend
                     result.swml_user_event({
@@ -2666,7 +2694,7 @@ class MovieAgent(AgentBase):
                     # Transition to browsing state
                     result.swml_change_step("browsing")
                 else:
-                    result = SwaigFunctionResult(
+                    result = spoken_result(
                         response=f"I couldn't find any {'movies' if content_type == 'movie' else 'TV shows'} matching those criteria. Try adjusting your filters."
                     )
                 
@@ -2674,7 +2702,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error discovering content: {e}")
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="I encountered an error while searching. Please try again."
                 )
         
@@ -2726,7 +2754,7 @@ class MovieAgent(AgentBase):
                 response += "\n".join(show_list) + "\n"
                 response += "They're all displayed on your screen. Which one interests you?"
                 
-                result = SwaigFunctionResult(response=response)
+                result = spoken_result(response=response)
                 
                 # Send event to frontend
                 event_data = {
@@ -2743,7 +2771,7 @@ class MovieAgent(AgentBase):
                 
             except Exception as e:
                 logger.error(f"Error getting trending TV shows: {e}")
-                return SwaigFunctionResult(
+                return spoken_result(
                     response="I couldn't fetch trending TV shows. Please try again."
                 )
     
