@@ -61,6 +61,9 @@ SERVICE_MIN_VOTES = 50
 # "New on Netflix": TMDB doesn't record when a title arrived on a service,
 # so recent means released within this many days and streaming there now.
 RECENT_ON_SERVICE_DAYS = 180
+# A film that opened in US theaters within this many days, and isn't out
+# digitally yet, is treated as still in theaters.
+IN_THEATERS_DAYS = 120
 
 
 def spoken_date(iso):
@@ -1577,23 +1580,49 @@ class MovieAgent(AgentBase):
                 return spoken_result(response="I couldn't check where that's available just now.")
 
             def names(kinds):
-                # Channel variants ("HBO Max Amazon Channel") repeat a service
-                # the caller already heard.
+                # Channel and with-ads variants ("HBO Max Amazon Channel",
+                # "Netflix Standard with Ads") repeat a service the caller
+                # already heard.
                 return [p["provider_name"] for p in providers.get("providers", [])
-                        if p["type"] in kinds and "channel" not in p["provider_name"].lower()][:4]
+                        if p["type"] in kinds
+                        and not any(w in p["provider_name"].lower() for w in ("channel", "with ads"))][:4]
 
             stream, rent, buy = names(("flatrate", "free", "ads")), names(("rent",)), names(("buy",))
+
+            # A new film is in cinemas long before any service has it, so
+            # "nowhere to stream" alone is the wrong answer for it.
+            in_theaters = ""
+            if content_type == "movie":
+                try:
+                    dates = self.tmdb.get_us_release_dates(content_id)
+                except Exception as e:
+                    logger.error(f"Error getting release dates: {e}")
+                    dates = {}
+                today = time.strftime("%Y-%m-%d")
+                opened, digital = dates.get("theatrical"), dates.get("digital")
+                recent = time.strftime("%Y-%m-%d", time.localtime(time.time() - IN_THEATERS_DAYS * 86400))
+                if opened and opened > today:
+                    in_theaters = f"{name} opens in US theaters on {spoken_date(opened)}."
+                elif opened and opened >= recent and not (digital and digital <= today):
+                    in_theaters = f"{name} is in theaters now. It opened in the US on {spoken_date(opened)}."
+                if in_theaters and digital and digital > today:
+                    in_theaters += f" It's due out to rent or buy on {spoken_date(digital)}."
+
             if not (stream or rent or buy):
-                response = f"I don't see {name} available to stream, rent or buy in the US right now."
+                response = in_theaters or f"I don't see {name} available to stream, rent or buy in the US right now."
+                if in_theaters:
+                    response += " It isn't streaming anywhere yet."
             else:
                 parts = []
                 if stream:
-                    parts.append(f"stream it on {', '.join(stream)}")
+                    parts.append(f"stream {name} on {', '.join(stream)}")
                 if rent:
-                    parts.append(f"rent it from {', '.join(rent)}")
+                    parts.append(f"{'rent it' if stream else f'rent {name}'} from {', '.join(rent)}")
                 elif buy:
-                    parts.append(f"buy it from {', '.join(buy)}")
-                response = f"In the US you can {', or '.join(parts)}. That's {name}."
+                    parts.append(f"{'buy it' if stream else f'buy {name}'} from {', '.join(buy)}")
+                response = f"In the US you can {', or '.join(parts)}."
+                if in_theaters:
+                    response = in_theaters + " " + response
             result = spoken_result(response=response)
             if providers.get("providers"):
                 result.swml_user_event({"type": "watch_providers", "data": providers})

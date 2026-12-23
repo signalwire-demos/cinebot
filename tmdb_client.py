@@ -1465,3 +1465,28 @@ class TMDBClient:
         }
         self._set_cache(cache_key, results, ttl=3600)
         return results
+
+    def get_us_release_dates(self, movie_id: int) -> Dict[str, Optional[str]]:
+        """A movie's US theatrical and digital release dates (YYYY-MM-DD).
+
+        theatrical is the wide release (type 3) if TMDB has one, otherwise
+        the limited release (type 2); premieres and festivals don't count.
+        digital is the release to rent, buy or stream (type 4). Either may
+        be None.
+        """
+        cache_key = self._get_cache_key("us_release_dates", movie_id=movie_id)
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        countries = tmdb.Movies(movie_id).release_dates().get("results", [])
+        us = next((c for c in countries if c.get("iso_3166_1") == "US"), {})
+
+        def first(release_type):
+            dates = sorted(r["release_date"][:10] for r in us.get("release_dates", [])
+                           if r.get("type") == release_type and r.get("release_date"))
+            return dates[0] if dates else None
+
+        result = {"theatrical": first(3) or first(2), "digital": first(4)}
+        self._set_cache(cache_key, result, ttl=86400)
+        return result
