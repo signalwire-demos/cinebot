@@ -55,6 +55,20 @@ SPOKEN_RATING_MIN_VOTES = 50
 RATING_SORT_MIN_VOTES = 300
 # discover sorted newest first: enough votes that someone has seen it.
 NEWEST_SORT_MIN_VOTES = 20
+# Theme and streaming-service lists: well-known titles, not every match.
+THEME_MIN_VOTES = 200
+SERVICE_MIN_VOTES = 50
+# "New on Netflix": TMDB doesn't record when a title arrived on a service,
+# so recent means released within this many days and streaming there now.
+RECENT_ON_SERVICE_DAYS = 180
+
+
+def spoken_date(iso):
+    """"2025-03-20" as "March 20, 2025", which reads naturally out loud."""
+    try:
+        return time.strftime("%B %-d, %Y", time.strptime(iso, "%Y-%m-%d"))
+    except (TypeError, ValueError):
+        return iso or "an unknown date"
 
 
 def spoken_title_list(items, title_key="title", date_key="release_date"):
@@ -682,6 +696,9 @@ class MovieAgent(AgentBase):
                 "Search for actors or directors",
                 "Show trending movies or TV shows",
                 "Show movies just released in theaters or to streaming, or coming soon",
+                "Say where a title can be streamed, rented or bought",
+                "Find movies or shows about a theme, or popular on a streaming service",
+                "List a film series in order, or when a show's next episode airs",
                 "Browse by genre",
                 "Clear the display"
             ]) \
@@ -689,7 +706,8 @@ class MovieAgent(AgentBase):
             .set_functions([
                 "multi_search", "search_movie", "search_tv", "search_person",
                 "get_trending", "get_trending_tv", "get_movies_by_genre",
-                "get_now_playing", "get_new_releases", "discover_content",
+                "get_now_playing", "get_new_releases",
+                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode", "discover_content",
                 "clear_display"
             ]) \
             .set_valid_steps([])
@@ -712,7 +730,8 @@ class MovieAgent(AgentBase):
                 "multi_search", "search_movie", "search_tv", "get_movie_details",
                 "get_tv_details", "search_person", "get_trending", "get_trending_tv",
                 "get_movies_by_genre", "discover_content", "clear_display",
-                "add_to_watchlist", "get_new_releases"
+                "add_to_watchlist", "get_new_releases",
+                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode"
             ]) \
             .set_valid_steps([])
         
@@ -730,7 +749,8 @@ class MovieAgent(AgentBase):
             .set_functions([
                 "get_cast_crew", "get_similar_content", "get_videos",
                 "add_to_watchlist", "search_movie", "search_person",
-                "clear_display", "get_new_releases"
+                "clear_display", "get_new_releases",
+                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode"
             ]) \
             .set_valid_steps([])
         
@@ -749,7 +769,8 @@ class MovieAgent(AgentBase):
             .set_functions([
                 "get_cast_crew", "get_season_details", "get_similar_content",
                 "get_videos", "add_to_watchlist", "search_movie", "search_tv",
-                "search_person", "clear_display", "get_new_releases"
+                "search_person", "clear_display", "get_new_releases",
+                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode"
             ]) \
             .set_valid_steps([])
         
@@ -766,7 +787,8 @@ class MovieAgent(AgentBase):
             .set_step_criteria("User wants to explore other content") \
             .set_functions([
                 "get_movie_details", "search_movie", "search_person",
-                "clear_display", "get_new_releases"
+                "clear_display", "get_new_releases",
+                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode"
             ]) \
             .set_valid_steps([])
         
@@ -1133,6 +1155,8 @@ class MovieAgent(AgentBase):
                 
                 response += f"It's a {genres} film that runs {runtime_hours} hours and {runtime_mins} minutes. "
                 response += f"The movie has a rating of {details['vote_average']:.1f} out of 10. "
+                if details.get("content_rating") and details["content_rating"] != "NR":
+                    response += f"It's rated {details['content_rating']}. "
                 
                 if details["overview"]:
                     response += f"Here's what it's about: {details['overview'][:200]}... "
@@ -1481,6 +1505,284 @@ class MovieAgent(AgentBase):
             })
             result.swml_change_step("browsing")
             return result
+
+        def resolve_title(title, content_type):
+            """(content_type, id, name) for a spoken title, or the title on
+            screen when none is given. content_type may be None to accept
+            either a movie or a TV show."""
+            if not title:
+                if content_type != "tv" and self.current_movie_id:
+                    return "movie", self.current_movie_id, None
+                if content_type != "movie" and self.current_tv_id:
+                    return "tv", self.current_tv_id, None
+                return None, None, None
+            if content_type == "tv":
+                found = self.tmdb.search_tv(title)["results"]
+                return ("tv", found[0]["id"], found[0]["name"]) if found else (None, None, None)
+            if content_type == "movie":
+                found = self.tmdb.search_movie(title)["results"]
+                return ("movie", found[0]["id"], found[0]["title"]) if found else (None, None, None)
+            found = [r for r in self.tmdb.multi_search(title)["results"]
+                     if r.get("media_type") in ("movie", "tv")]
+            if not found:
+                return None, None, None
+            top = found[0]
+            return top["media_type"], top["id"], top.get("title") or top.get("name")
+
+        def show_list(result, items, title, badge):
+            """Put a list of titles on screen and remember their positions."""
+            self.search_result_mapping = {}
+            for i, item in enumerate(items, 1):
+                self.search_result_mapping[i] = {
+                    "type": item.get("media_type", "movie"),
+                    "id": item["id"],
+                    "title": item["title"],
+                    "year": (item.get("release_date") or "")[:4],
+                }
+            result.swml_user_event({
+                "type": "now_playing",
+                "data": {"results": items, "title": title, "badge": badge},
+            })
+            result.swml_change_step("browsing")
+
+        @self.tool(
+            name="get_where_to_watch",
+            description=(
+                "Where a movie or TV show can be streamed, rented or bought in "
+                "the US. Use for 'where can I watch X', 'is it on Netflix'. "
+                "Leave title empty for the title on screen."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "The movie or show the caller named, if any"},
+                    "content_type": {"type": "string", "enum": ["movie", "tv"],
+                                     "description": "Set only if the caller said movie or show"},
+                },
+                "required": []
+            }
+        )
+        def get_where_to_watch(args, raw_data):
+            try:
+                content_type, content_id, name = resolve_title(args.get("title"), args.get("content_type"))
+                if not content_id:
+                    return spoken_result(response="Which movie or show would you like me to check?")
+                if not name:
+                    details = (self.tmdb.get_tv_details(content_id) if content_type == "tv"
+                               else self.tmdb.get_movie_details(content_id))
+                    name = details.get("name") or details.get("title")
+                providers = self.tmdb.get_watch_providers(content_id, content_type=content_type)
+            except Exception as e:
+                logger.error(f"Error getting watch providers: {e}")
+                return spoken_result(response="I couldn't check where that's available just now.")
+
+            def names(kinds):
+                # Channel variants ("HBO Max Amazon Channel") repeat a service
+                # the caller already heard.
+                return [p["provider_name"] for p in providers.get("providers", [])
+                        if p["type"] in kinds and "channel" not in p["provider_name"].lower()][:4]
+
+            stream, rent, buy = names(("flatrate", "free", "ads")), names(("rent",)), names(("buy",))
+            if not (stream or rent or buy):
+                response = f"I don't see {name} available to stream, rent or buy in the US right now."
+            else:
+                parts = []
+                if stream:
+                    parts.append(f"stream it on {', '.join(stream)}")
+                if rent:
+                    parts.append(f"rent it from {', '.join(rent)}")
+                elif buy:
+                    parts.append(f"buy it from {', '.join(buy)}")
+                response = f"In the US you can {', or '.join(parts)}. That's {name}."
+            result = spoken_result(response=response)
+            if providers.get("providers"):
+                result.swml_user_event({"type": "watch_providers", "data": providers})
+            return result
+
+        @self.tool(
+            name="find_by_theme",
+            description=(
+                "Movies or TV shows about a subject or theme: 'movies about "
+                "time travel', 'heist films', 'shows about zombies'."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "theme": {"type": "string", "description": "The subject, in a word or two (e.g. 'time travel', 'heist')"},
+                    "content_type": {"type": "string", "enum": ["movie", "tv"], "description": "movie unless the caller asked for shows"},
+                },
+                "required": ["theme"]
+            }
+        )
+        def find_by_theme(args, raw_data):
+            theme = (args.get("theme") or "").strip()
+            content_type = args.get("content_type") or "movie"
+            if not theme:
+                return spoken_result(response="What subject would you like movies about?")
+            try:
+                keyword = self.tmdb.find_keyword(theme)
+                items = []
+                if keyword:
+                    items = self.tmdb.discover_list(content_type, {
+                        "with_keywords": keyword["id"],
+                        "vote_count.gte": THEME_MIN_VOTES,
+                        # Most-voted first: the films people expect for a
+                        # theme (Jurassic Park for dinosaurs), not whatever
+                        # minor new release is trending this week.
+                        "sort_by": "vote_count.desc",
+                    })["results"]
+            except Exception as e:
+                logger.error(f"Error finding theme {theme}: {e}")
+                return spoken_result(response="I had trouble searching by subject just now.")
+            kind = "movies" if content_type == "movie" else "shows"
+            if not items:
+                return spoken_result(response=f"I couldn't find well-known {kind} about {theme}.")
+            result = spoken_result(response=(
+                f"Here are well-known {kind} about {theme}:\n"
+                f"{spoken_title_list(items)}\n"
+                "Which one would you like to know more about?"
+            ))
+            show_list(result, items, f"{kind.title()} about {keyword['name']}", keyword["name"].title())
+            return result
+
+        @self.tool(
+            name="get_on_streaming_service",
+            description=(
+                "Popular movies or TV shows on one streaming service, e.g. "
+                "'what's on Netflix', 'new movies on Hulu'."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "service": {"type": "string", "description": "The service the caller named (Netflix, Prime Video, Disney Plus, Max, Hulu, Apple TV, Paramount Plus, Peacock, ...)"},
+                    "content_type": {"type": "string", "enum": ["movie", "tv"], "description": "movie unless the caller asked for shows"},
+                    "recent": {"type": "boolean", "description": "True when the caller asked for new or recent titles"},
+                },
+                "required": ["service"]
+            }
+        )
+        def get_on_streaming_service(args, raw_data):
+            content_type = args.get("content_type") or "movie"
+            recent = bool(args.get("recent"))
+            try:
+                provider = self.tmdb.find_watch_provider(args.get("service") or "")
+                if not provider:
+                    return spoken_result(response=(
+                        f"I don't know a streaming service called {args.get('service')}. "
+                        "I can check Netflix, Prime Video, Disney Plus, Max, Hulu, Apple TV, "
+                        "Paramount Plus or Peacock."
+                    ))
+                params = {
+                    "watch_region": "US",
+                    "with_watch_providers": provider["id"],
+                    "with_watch_monetization_types": "flatrate",
+                    "vote_count.gte": SERVICE_MIN_VOTES,
+                }
+                if recent:
+                    since = time.strftime("%Y-%m-%d", time.localtime(time.time() - RECENT_ON_SERVICE_DAYS * 86400))
+                    params["primary_release_date.gte" if content_type == "movie" else "first_air_date.gte"] = since
+                items = self.tmdb.discover_list(content_type, params)["results"]
+            except Exception as e:
+                logger.error(f"Error getting titles on {args.get('service')}: {e}")
+                return spoken_result(response="I had trouble checking that service just now.")
+            kind = "movies" if content_type == "movie" else "shows"
+            if not items:
+                return spoken_result(response=f"I couldn't find {kind} on {provider['name']} just now.")
+            # TMDB doesn't record when a title arrived on a service, so
+            # "new" means released in the last few months and on it now.
+            what = (f"recent {kind} streaming on {provider['name']}, released in the last six months"
+                    if recent else f"popular {kind} streaming on {provider['name']} right now")
+            result = spoken_result(response=(
+                f"Here are {what}:\n{spoken_title_list(items)}\n"
+                "Which one would you like to know more about?"
+            ))
+            show_list(result, items, f"On {provider['name']}", provider["name"])
+            return result
+
+        @self.tool(
+            name="get_franchise",
+            description=(
+                "Every movie in a film series, in release order: 'the Harry "
+                "Potter movies in order', 'what are the other Dune films'. "
+                "Leave title empty for the movie on screen."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "A movie or series name the caller said, if any"},
+                },
+                "required": []
+            }
+        )
+        def get_franchise(args, raw_data):
+            try:
+                _, movie_id, _ = resolve_title(args.get("title"), "movie")
+                if not movie_id:
+                    return spoken_result(response="Which film series would you like?")
+                collection = self.tmdb.get_movie_details(movie_id).get("collection")
+                if not collection:
+                    return spoken_result(response="That movie isn't part of a film series that I know of.")
+                details = self.tmdb.get_collection_details(collection["id"])
+            except Exception as e:
+                logger.error(f"Error getting franchise: {e}")
+                return spoken_result(response="I had trouble looking up that series just now.")
+
+            today = time.strftime("%Y-%m-%d")
+            parts = [p for p in details["parts"] if p.get("release_date")]
+            released = [p for p in parts if p["release_date"] <= today]
+            coming = [p for p in parts if p["release_date"] > today]
+            lines = [f"{i}. '{p['title']}' ({p['release_date'][:4]})" for i, p in enumerate(released, 1)]
+            response = f"The {details['name']} has {len(released)} released film{'s' if len(released) != 1 else ''}, in order:\n" + "\n".join(lines)
+            if coming:
+                response += "\nStill to come: " + ", ".join(f"'{p['title']}' ({p['release_date'][:4]})" for p in coming)
+            response += "\nWhich one would you like to know more about?"
+            items = [{
+                "id": p["id"], "media_type": "movie", "title": p["title"],
+                "release_date": p["release_date"],
+                "poster_path": self.tmdb.get_poster_url(p.get("poster_path") or ""),
+                "vote_average": p.get("vote_average", 0), "vote_count": p.get("vote_count", 0),
+            } for p in released + coming]
+            result = spoken_result(response=response)
+            show_list(result, items, details["name"], "Series")
+            return result
+
+        @self.tool(
+            name="get_next_episode",
+            description=(
+                "When a TV show's next episode airs, and when the last one "
+                "aired. Leave title empty for the show on screen."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "The show the caller named, if any"},
+                },
+                "required": []
+            }
+        )
+        def get_next_episode(args, raw_data):
+            try:
+                _, tv_id, _ = resolve_title(args.get("title"), "tv")
+                if not tv_id:
+                    return spoken_result(response="Which show would you like me to check?")
+                info = self.tmdb.get_next_episode(tv_id)
+            except Exception as e:
+                logger.error(f"Error getting next episode: {e}")
+                return spoken_result(response="I couldn't check that show's schedule just now.")
+
+            def episode(ep):
+                return f"season {ep['season_number']} episode {ep['episode_number']}, \"{ep['name']}\""
+
+            name, nxt, last = info["name"], info.get("next_episode"), info.get("last_episode")
+            if nxt:
+                response = f"The next episode of {name} is {episode(nxt)}, airing {spoken_date(nxt['air_date'])}."
+            elif info.get("status") in ("Ended", "Canceled"):
+                response = f"{name} has {info['status'].lower()}, so there are no more episodes."
+            else:
+                response = f"{name} doesn't have a next episode scheduled yet."
+            if last and not nxt:
+                response += f" The last one was {episode(last)}, on {spoken_date(last['air_date'])}."
+            return spoken_result(response=response)
 
         @self.tool(
             name="get_similar_content", 
@@ -2401,6 +2703,8 @@ class MovieAgent(AgentBase):
                     response += f"It airs on {', '.join(details['networks'][:2])}. "
                 
                 response += f"The show has a rating of {details['vote_average']:.1f} out of 10. "
+                if details.get("content_rating") and details["content_rating"] != "NR":
+                    response += f"It's rated {details['content_rating']}. "
                 
                 if details["overview"]:
                     response += f"Here's what it's about: {details['overview'][:200]}... "

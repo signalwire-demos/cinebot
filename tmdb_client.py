@@ -153,7 +153,8 @@ class TMDBClient:
             "status": info.get("status", ""),
             "production_companies": [
                 c["name"] for c in info.get("production_companies", [])[:3]
-            ]
+            ],
+            "collection": info.get("belongs_to_collection")
         }
         
         # Get content rating (MPAA rating for US)
@@ -394,16 +395,16 @@ class TMDBClient:
         self._set_cache(cache_key, results, ttl=604800)
         return results
     
-    def get_watch_providers(self, movie_id: int, country: str = "US") -> Dict[str, Any]:
-        """Get watch provider information for a movie"""
-        cache_key = self._get_cache_key("watch_providers", movie_id=movie_id, country=country)
+    def get_watch_providers(self, movie_id: int, country: str = "US", content_type: str = "movie") -> Dict[str, Any]:
+        """Get watch provider information for a movie, or a TV show with content_type="tv"."""
+        cache_key = self._get_cache_key("watch_providers", movie_id=movie_id, country=country, content_type=content_type)
         cached = self._get_cached(cache_key)
         if cached:
             return cached
         
         try:
-            movie = tmdb.Movies(movie_id)
-            providers = movie.watch_providers()
+            item = tmdb.TV(movie_id) if content_type == "tv" else tmdb.Movies(movie_id)
+            providers = item.watch_providers()
             
             country_data = providers.get("results", {}).get(country, {})
             
@@ -1029,7 +1030,7 @@ class TMDBClient:
         if cached:
             return cached
         
-        collection = tmdb.Collection(collection_id)
+        collection = tmdb.Collections(collection_id)
         info = collection.info()
         
         results = {
@@ -1254,6 +1255,8 @@ class TMDBClient:
         
         results = {
             "id": tv_id,
+            "name": info.get("name", ""),
+            "status": info.get("status", ""),
             "next_episode": None,
             "last_episode": None
         }
@@ -1359,4 +1362,106 @@ class TMDBClient:
             results = discover.tv(**params)
         
         self._set_cache(cache_key, results, ttl=3600)  # 1 hour cache
+        return results
+
+    # ============= THEMES, STREAMING SERVICES, FRANCHISES =============
+
+    def find_keyword(self, theme: str) -> Optional[Dict[str, Any]]:
+        """The TMDB keyword for a theme like "time travel" or "heists".
+
+        Keyword search ranks loosely ("dinosaurs" returns "dinosauri" first),
+        so an exact name match wins, then the singular, then TMDB's first.
+        """
+        cache_key = self._get_cache_key("find_keyword", theme=theme.lower())
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        search = tmdb.Search()
+        search.keyword(query=theme)
+        found = search.results or []
+        if not found:
+            return None
+        wanted = theme.strip().lower()
+        singular = wanted[:-1] if wanted.endswith("s") else wanted
+        match = (next((k for k in found if k["name"].lower() == wanted), None)
+                 or next((k for k in found if k["name"].lower() == singular), None)
+                 or found[0])
+        keyword = {"id": match["id"], "name": match["name"]}
+        self._set_cache(cache_key, keyword, ttl=604800)
+        return keyword
+
+    # Spoken names for the services people ask for most, mapped to TMDB's
+    # US provider ids. TMDB lists many variants of each (the Amazon channel,
+    # the with-ads plan, the store), and the plain service is what callers mean.
+    PROVIDER_ALIASES = {
+        "netflix": 8, "amazon": 9, "prime": 9, "prime video": 9,
+        "amazon prime": 9, "amazon prime video": 9, "hulu": 15,
+        "disney": 337, "disney plus": 337, "disney+": 337,
+        "max": 1899, "hbo": 1899, "hbo max": 1899,
+        "apple": 350, "apple tv": 350, "apple tv plus": 350, "apple tv+": 350,
+        "paramount": 2303, "paramount plus": 2303, "paramount+": 2303,
+        "peacock": 386,
+    }
+
+    def find_watch_provider(self, name: str, region: str = "US") -> Optional[Dict[str, Any]]:
+        """A streaming service by spoken name: {"id", "name"}, or None."""
+        cache_key = self._get_cache_key("find_watch_provider", name=name.lower(), region=region)
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        listing = tmdb.WatchProviders().movie(watch_region=region).get("results", [])
+        by_id = {p["provider_id"]: p["provider_name"] for p in listing}
+        wanted = name.strip().lower()
+        provider_id = self.PROVIDER_ALIASES.get(wanted)
+        if provider_id is None:
+            # Otherwise the closest plain listing: an exact name, then one
+            # starting with what was said, skipping channel and store variants.
+            plain = [p for p in listing
+                     if not any(w in p["provider_name"].lower() for w in ("channel", "store", "with ads", "kids"))]
+            match = (next((p for p in plain if p["provider_name"].lower() == wanted), None)
+                     or next((p for p in plain if p["provider_name"].lower().startswith(wanted)), None))
+            provider_id = match["provider_id"] if match else None
+        if provider_id is None or provider_id not in by_id:
+            return None
+        provider = {"id": provider_id, "name": by_id[provider_id]}
+        self._set_cache(cache_key, provider, ttl=604800)
+        return provider
+
+    def discover_list(self, content_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """discover/movie or discover/tv, as a uniform list the agent and the
+        screen can both use: every item has "title" and "release_date", TV
+        shows included."""
+        cache_key = self._get_cache_key(f"discover_list_{content_type}", **params)
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        discover = tmdb.Discover()
+        query = {"include_adult": "false", "language": "en-US", "sort_by": "popularity.desc", **params}
+        if content_type == "tv":
+            discover.tv(**query)
+        else:
+            discover.movie(**query)
+
+        results = {
+            "results": [
+                {
+                    "id": item["id"],
+                    "media_type": content_type,
+                    "title": item.get("title") or item.get("name", ""),
+                    "release_date": item.get("release_date") or item.get("first_air_date", ""),
+                    "poster_path": self.get_poster_url(item.get("poster_path", "")),
+                    "backdrop_path": self.get_poster_url(item.get("backdrop_path", ""), "w1280"),
+                    "overview": item.get("overview", ""),
+                    "vote_average": item.get("vote_average", 0),
+                    "vote_count": item.get("vote_count", 0),
+                    "popularity": item.get("popularity", 0),
+                }
+                for item in discover.results[:20]
+            ],
+            "total_results": discover.total_results,
+        }
+        self._set_cache(cache_key, results, ttl=3600)
         return results
