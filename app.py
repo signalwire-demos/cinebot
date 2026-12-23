@@ -44,8 +44,9 @@ def lookup_result(response):
     return SwaigFunctionResult(response).back_to_back_functions(True)
 
 
-# How many titles a list result names out loud. The screen shows the full
-# list; reading twenty titles and ratings to a caller loses them.
+# How many titles of a list the agent reads out loud. It is given every
+# title on screen, numbered the same way, so it can answer about any of
+# them; reading twenty titles and ratings to a caller loses them.
 SPOKEN_LIST_LIMIT = 8
 # Below this many votes a TMDB rating says little (a new film at 7.6 from
 # 20 votes), so it isn't spoken.
@@ -75,19 +76,24 @@ def spoken_date(iso):
 
 
 def spoken_title_list(items, title_key="title", date_key="release_date"):
-    """Numbered titles for the model to read, short enough for a voice call."""
+    """Every title on screen, numbered as the screen numbers them, with a
+    note to read only the first few aloud. The agent sees the whole list so
+    "tell me about number fourteen" works."""
     lines = []
-    for i, item in enumerate(items[:SPOKEN_LIST_LIMIT], 1):
-        line = f"{i}. '{item[title_key]}'"
-        year = (item.get(date_key) or "")[:4]
+    for i, item in enumerate(items, 1):
+        line = f"{i}. '{item.get(title_key) or item.get('title') or item.get('name')}'"
+        year = (item.get(date_key) or item.get("release_date") or item.get("first_air_date") or "")[:4]
         if year:
             line += f" ({year})"
-        if item.get("vote_count", 0) >= SPOKEN_RATING_MIN_VOTES:
+        # Lists without vote counts (recommendations) keep their rating.
+        if item.get("vote_count", SPOKEN_RATING_MIN_VOTES) >= SPOKEN_RATING_MIN_VOTES:
             line += f" - Rating: {item.get('vote_average', 0):.1f}/10"
         lines.append(line)
-    extra = len(items) - SPOKEN_LIST_LIMIT
-    if extra > 0:
-        lines.append(f"(and {extra} more on screen)")
+    if len(items) > SPOKEN_LIST_LIMIT:
+        lines.append(
+            f"(All {len(items)} are on screen. Read out about the first "
+            f"{SPOKEN_LIST_LIMIT}; the caller can ask about any of them by number or name.)"
+        )
     return "\n".join(lines)
 
 
@@ -1276,7 +1282,9 @@ class MovieAgent(AgentBase):
                 }
                 
                 # Build response - store cast IDs for voice navigation
-                top_cast = cast_crew["cast"][:5]
+                # Everyone on screen, so "who plays number seven" works; the
+                # spoken summary below still names the first few.
+                top_cast = cast_crew["cast"]
                 cast_descriptions = []
                 self.person_search_mapping = {}  # Reset person mapping for voice selection
                 
@@ -1285,7 +1293,7 @@ class MovieAgent(AgentBase):
                         cast_descriptions.append(f"{actor['name']} as {actor.get('character', 'Unknown')}")
                     else:
                         # TV shows might have roles instead of character
-                        cast_descriptions.append(f"{actor['name']} as {actor.get('character', actor.get('roles', [{}])[0].get('character', 'Unknown'))}")
+                        cast_descriptions.append(f"{actor['name']} as {actor.get('character') or (actor.get('roles') or [{}])[0].get('character', 'Unknown')}")
                     
                     # Store mapping for voice selection
                     self.person_search_mapping[i] = {
@@ -1325,6 +1333,10 @@ class MovieAgent(AgentBase):
                     if executive_producers:
                         response += f"Executive produced by {', '.join([p['name'] for p in executive_producers])}. "
                 
+                if len(cast_descriptions) > 5:
+                    response += ("\nFull cast on screen, numbered: "
+                                 + "; ".join(f"{i}. {d}" for i, d in enumerate(cast_descriptions, 1))
+                                 + ". (Don't read this list out; use it if the caller asks about someone.) ")
                 response += "Would you like to know more about any of these people?"
                 
                 # Update last person search info for AI
@@ -1894,7 +1906,7 @@ class MovieAgent(AgentBase):
                     descriptions = []
                     self.search_result_mapping = {}
                     
-                    for i, item in enumerate(similar[:8], 1):  # Show more results for voice
+                    for i, item in enumerate(similar, 1):
                         if content_type == "movie":
                             year = item.get('release_date', '')[:4] if item.get('release_date') else ''
                             title = item['title']
@@ -1921,7 +1933,7 @@ class MovieAgent(AgentBase):
                             }
                     
                     response = f"Based on {content_name}, you might enjoy these similar {'movies' if content_type == 'movie' else 'TV shows'}:\n"
-                    response += "\n".join(descriptions[:6]) + "\n"  # Voice-friendly, not too many
+                    response += spoken_title_list(similar) + "\n"
                     response += f"Which one would you like to know more about?"
                     
                     # Update last search info for AI voice navigation
@@ -2202,7 +2214,7 @@ class MovieAgent(AgentBase):
                     
                     # Log filmography IDs for AI reference
                     filmography_info = f"FILMOGRAPHY for {details['name']} with IDs:\n"
-                    for i, film in enumerate(films[:24], 1):  # Show top 20 for AI
+                    for i, film in enumerate(films, 1):
                         year = film.get('release_date', '')[:4] if film.get('release_date') else ''
                         filmography_info += f"  {i}. {film['title']} ({year}) -> movie_id={film['id']}\n"
                     logger.info(f"Person filmography: {filmography_info}")
@@ -2222,6 +2234,10 @@ class MovieAgent(AgentBase):
                         response += f"{bio_snippet}... "
                     
                     response += f"I'm showing all {total_movies} movies on your screen."
+                    # The agent gets the whole filmography as numbered on
+                    # screen, so it can open any film the caller picks.
+                    response += ("\n" + filmography_info
+                                 + "(Don't read this list out; use it when the caller picks a film.)")
                     
                     result = spoken_result(response=response)
                     
@@ -2251,7 +2267,7 @@ class MovieAgent(AgentBase):
                             # Log filmography IDs for AI reference
                             films = details.get("filmography", [])
                             filmography_info = f"FILMOGRAPHY for {details['name']} with IDs:\n"
-                            for i, film in enumerate(films[:24], 1):  # Show top 20 for AI
+                            for i, film in enumerate(films, 1):
                                 year = film.get('release_date', '')[:4] if film.get('release_date') else ''
                                 filmography_info += f"  {i}. {film['title']} ({year}) -> movie_id={film['id']}\n"
                             logger.info(f"Person filmography: {filmography_info}")
@@ -2260,6 +2276,8 @@ class MovieAgent(AgentBase):
                             if total_movies:
                                 response += f"They've appeared in {total_movies} movies. "
                             response += f"I'm displaying their complete filmography on your screen."
+                            response += ("\n" + filmography_info
+                                         + "(Don't read this list out; use it when the caller picks a film.)")
                             
                             result = spoken_result(response=response)
                             
@@ -3089,7 +3107,7 @@ class MovieAgent(AgentBase):
                     # Build response
                     self.search_result_mapping = {}
                     
-                    for i, item in enumerate(results["results"][:15], 1):
+                    for i, item in enumerate(results["results"], 1):
                         if content_type == "movie":
                             year = item.get('release_date', '')[:4] if item.get('release_date') else ''
                             title = item['title']
@@ -3126,9 +3144,9 @@ class MovieAgent(AgentBase):
                     
                     response = f"Here are {'movies' if content_type == 'movie' else 'TV shows'} {filter_str}:\n"
                     if content_type == "movie":
-                        response += spoken_title_list(results["results"][:15])
+                        response += spoken_title_list(results["results"])
                     else:
-                        response += spoken_title_list(results["results"][:15], "name", "first_air_date")
+                        response += spoken_title_list(results["results"], "name", "first_air_date")
                     response += "\n\nWhich one would you like to explore?"
                     
                     result = spoken_result(response=response)
