@@ -848,6 +848,10 @@ class TMDBClient:
             params["primary_release_date.gte"] = f"{filters['year_gte']}-01-01"
         if "year_lte" in filters:
             params["primary_release_date.lte"] = f"{filters['year_lte']}-12-31"
+        if "release_date_lte" in filters:
+            params["primary_release_date.lte"] = filters["release_date_lte"]
+        if "vote_count_gte" in filters:
+            params["vote_count.gte"] = filters["vote_count_gte"]
         if "genre_ids" in filters:
             params["with_genres"] = ",".join(map(str, filters["genre_ids"]))
         if "vote_average_gte" in filters:
@@ -881,6 +885,7 @@ class TMDBClient:
                     "overview": movie.get("overview", ""),
                     "poster_path": self.get_poster_url(movie.get("poster_path", "")),
                     "vote_average": movie.get("vote_average", 0),
+                    "vote_count": movie.get("vote_count", 0),
                     "popularity": movie.get("popularity", 0)
                 }
                 for movie in discover.results[:20]
@@ -915,6 +920,10 @@ class TMDBClient:
             params["air_date.gte"] = filters["air_date_gte"]
         if "air_date_lte" in filters:
             params["air_date.lte"] = filters["air_date_lte"]
+        if "first_air_date_lte" in filters:
+            params["first_air_date.lte"] = filters["first_air_date_lte"]
+        if "vote_count_gte" in filters:
+            params["vote_count.gte"] = filters["vote_count_gte"]
         if "genre_ids" in filters:
             params["with_genres"] = ",".join(map(str, filters["genre_ids"]))
         if "vote_average_gte" in filters:
@@ -943,6 +952,7 @@ class TMDBClient:
                     "overview": show.get("overview", ""),
                     "poster_path": self.get_poster_url(show.get("poster_path", "")),
                     "vote_average": show.get("vote_average", 0),
+                    "vote_count": show.get("vote_count", 0),
                     "popularity": show.get("popularity", 0)
                 }
                 for show in discover.results[:20]
@@ -1111,12 +1121,83 @@ class TMDBClient:
                 "backdrop_path": self.get_poster_url(movie.get("backdrop_path", ""), "w1280"),
                 "overview": movie.get("overview", ""),
                 "vote_average": movie.get("vote_average", 0),
+                "vote_count": movie.get("vote_count", 0),
                 "popularity": movie.get("popularity", 0)
             })
-        
+
         self._set_cache(cache_key, results, ttl=3600)  # 1 hour cache for current releases
         return results
-    
+
+    # Release windows for get_new_releases, in days.
+    NEW_RELEASE_DAYS = 30       # released in the region within this many days
+    NEW_RELEASE_FIRST_DAYS = 45  # and first released anywhere within this many
+    UPCOMING_DAYS = 30
+
+    def get_new_releases(self, where: str = "theaters", region: str = "US") -> Dict[str, Any]:
+        """Movies just released in theaters or to streaming, or coming soon.
+
+        Uses discover/movie with the region's release dates. The
+        primary_release_date floor matters: TMDB counts re-releases as
+        theatrical releases, so without it a December query returns holiday
+        classics from 2004 next to this month's films. The vote floor drops
+        titles almost nobody has seen; upcoming films have no votes yet, so
+        that mode has none.
+        """
+        cache_key = self._get_cache_key("new_releases", where=where, region=region,
+                                        day=datetime.now().strftime("%Y-%m-%d"))
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        today = datetime.now().date()
+        params = {"region": region, "sort_by": "popularity.desc",
+                  "include_adult": "false", "language": "en-US"}
+        if where == "upcoming":
+            minimum = today + timedelta(days=1)
+            maximum = today + timedelta(days=self.UPCOMING_DAYS)
+            params.update({
+                "with_release_type": "2|3",
+                "primary_release_date.gte": (today - timedelta(days=self.NEW_RELEASE_DAYS)).isoformat(),
+            })
+        else:
+            minimum = today - timedelta(days=self.NEW_RELEASE_DAYS)
+            maximum = today
+            params["vote_count.gte"] = 10
+            if where == "streaming":
+                # Digital release: new to rent, buy or stream, whenever it
+                # was in theaters.
+                params["with_release_type"] = "4"
+            else:
+                params["with_release_type"] = "2|3"
+                params["primary_release_date.gte"] = (today - timedelta(days=self.NEW_RELEASE_FIRST_DAYS)).isoformat()
+        params["release_date.gte"] = minimum.isoformat()
+        params["release_date.lte"] = maximum.isoformat()
+
+        discover = tmdb.Discover()
+        discover.movie(**params)
+
+        results = {
+            "results": [
+                {
+                    "id": movie["id"],
+                    "title": movie["title"],
+                    "release_date": movie.get("release_date", ""),
+                    "poster_path": self.get_poster_url(movie.get("poster_path", "")),
+                    "backdrop_path": self.get_poster_url(movie.get("backdrop_path", ""), "w1280"),
+                    "overview": movie.get("overview", ""),
+                    "vote_average": movie.get("vote_average", 0),
+                    "vote_count": movie.get("vote_count", 0),
+                    "popularity": movie.get("popularity", 0)
+                }
+                for movie in discover.results[:20]
+            ],
+            "dates": {"minimum": minimum.isoformat(), "maximum": maximum.isoformat()},
+            "total_results": discover.total_results,
+        }
+
+        self._set_cache(cache_key, results, ttl=3600)
+        return results
+
     def get_recommendations(self, content_id: int, content_type: str = "movie") -> Dict[str, Any]:
         """Get ML-based recommendations (better than similar)"""
         cache_key = self._get_cache_key(f"{content_type}_recommendations", content_id=content_id)

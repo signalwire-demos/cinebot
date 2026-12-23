@@ -44,6 +44,36 @@ def lookup_result(response):
     return SwaigFunctionResult(response).back_to_back_functions(True)
 
 
+# How many titles a list result names out loud. The screen shows the full
+# list; reading twenty titles and ratings to a caller loses them.
+SPOKEN_LIST_LIMIT = 8
+# Below this many votes a TMDB rating says little (a new film at 7.6 from
+# 20 votes), so it isn't spoken.
+SPOKEN_RATING_MIN_VOTES = 50
+# discover sorted by rating needs a vote floor, or it returns films rated
+# 10.0 by a single vote.
+RATING_SORT_MIN_VOTES = 300
+# discover sorted newest first: enough votes that someone has seen it.
+NEWEST_SORT_MIN_VOTES = 20
+
+
+def spoken_title_list(items, title_key="title", date_key="release_date"):
+    """Numbered titles for the model to read, short enough for a voice call."""
+    lines = []
+    for i, item in enumerate(items[:SPOKEN_LIST_LIMIT], 1):
+        line = f"{i}. '{item[title_key]}'"
+        year = (item.get(date_key) or "")[:4]
+        if year:
+            line += f" ({year})"
+        if item.get("vote_count", 0) >= SPOKEN_RATING_MIN_VOTES:
+            line += f" - Rating: {item.get('vote_average', 0):.1f}/10"
+        lines.append(line)
+    extra = len(items) - SPOKEN_LIST_LIMIT
+    if extra > 0:
+        lines.append(f"(and {extra} more on screen)")
+    return "\n".join(lines)
+
+
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
@@ -651,6 +681,7 @@ class MovieAgent(AgentBase):
                 "Search for TV shows by title",
                 "Search for actors or directors",
                 "Show trending movies or TV shows",
+                "Show movies just released in theaters or to streaming, or coming soon",
                 "Browse by genre",
                 "Clear the display"
             ]) \
@@ -658,7 +689,8 @@ class MovieAgent(AgentBase):
             .set_functions([
                 "multi_search", "search_movie", "search_tv", "search_person",
                 "get_trending", "get_trending_tv", "get_movies_by_genre",
-                "get_now_playing", "discover_content", "clear_display"
+                "get_now_playing", "get_new_releases", "discover_content",
+                "clear_display"
             ]) \
             .set_valid_steps([])
         
@@ -671,6 +703,7 @@ class MovieAgent(AgentBase):
                 "Search for more movies or TV shows",
                 "Search for people",
                 "View trending content",
+                "Show new releases or upcoming movies",
                 "Browse genres",
                 "Add to watchlist"
             ]) \
@@ -679,7 +712,7 @@ class MovieAgent(AgentBase):
                 "multi_search", "search_movie", "search_tv", "get_movie_details",
                 "get_tv_details", "search_person", "get_trending", "get_trending_tv",
                 "get_movies_by_genre", "discover_content", "clear_display",
-                "add_to_watchlist"
+                "add_to_watchlist", "get_new_releases"
             ]) \
             .set_valid_steps([])
         
@@ -697,7 +730,7 @@ class MovieAgent(AgentBase):
             .set_functions([
                 "get_cast_crew", "get_similar_content", "get_videos",
                 "add_to_watchlist", "search_movie", "search_person",
-                "clear_display"
+                "clear_display", "get_new_releases"
             ]) \
             .set_valid_steps([])
         
@@ -716,7 +749,7 @@ class MovieAgent(AgentBase):
             .set_functions([
                 "get_cast_crew", "get_season_details", "get_similar_content",
                 "get_videos", "add_to_watchlist", "search_movie", "search_tv",
-                "search_person", "clear_display"
+                "search_person", "clear_display", "get_new_releases"
             ]) \
             .set_valid_steps([])
         
@@ -733,7 +766,7 @@ class MovieAgent(AgentBase):
             .set_step_criteria("User wants to explore other content") \
             .set_functions([
                 "get_movie_details", "search_movie", "search_person",
-                "clear_display"
+                "clear_display", "get_new_releases"
             ]) \
             .set_valid_steps([])
         
@@ -1340,24 +1373,22 @@ class MovieAgent(AgentBase):
                 results = self.tmdb.get_now_playing(region=region)
                 
                 if results["results"]:
-                    movie_list = []
                     self.search_result_mapping = {}  # Use same mapping as search
                     
                     for i, m in enumerate(results["results"][:24], 1):
                         year = m.get('release_date', '')[:4] if m.get('release_date') else ''
-                        movie_list.append(f"{i}. '{m['title']}' ({year}) - Rating: {m['vote_average']:.1f}/10")
-                        
+
                         # Store mapping for AI
                         self.search_result_mapping[i] = {
                             "id": m['id'],
                             "title": m['title'],
                             "year": year
                         }
-                    
+
                     response = f"Here are the movies currently playing in theaters"
                     if region != "US":
                         response += f" in {region}"
-                    response += f":\n{chr(10).join(movie_list)}\n"
+                    response += f":\n{spoken_title_list(results['results'][:24])}\n"
                     response += "Which movie would you like to know more about?"
                     
                     result = spoken_result(response=response)
@@ -1382,7 +1413,75 @@ class MovieAgent(AgentBase):
                 return spoken_result(
                     response="I had trouble getting current theater listings. Let me show you trending movies instead."
                 )
-        
+
+        @self.tool(
+            name="get_new_releases",
+            description=(
+                "Movies just released or coming soon. Use for 'what just came "
+                "out', 'new movies', 'what's new to stream', 'what's coming "
+                "out soon'."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "where": {
+                        "type": "string",
+                        "enum": ["theaters", "streaming", "upcoming"],
+                        "description": (
+                            "theaters: released in cinemas in the last month "
+                            "(the default for 'just released'). streaming: "
+                            "newly out to stream, rent or buy. upcoming: "
+                            "opening in cinemas in the next month."
+                        ),
+                    }
+                },
+                "required": []
+            }
+        )
+        def get_new_releases(args, raw_data):
+            where = args.get("where") or "theaters"
+            if where not in ("theaters", "streaming", "upcoming"):
+                where = "theaters"
+            logger.info(f"get_new_releases called: where={where}")
+            heading = {
+                "theaters": ("New in Theaters", "New", "movies released in theaters in the last month"),
+                "streaming": ("New to Streaming", "Streaming", "movies newly out to stream, rent or buy in the last month"),
+                "upcoming": ("Coming Soon", "Coming Soon", "movies opening in theaters in the next month"),
+            }[where]
+
+            try:
+                results = self.tmdb.get_new_releases(where=where)
+            except Exception as e:
+                logger.error(f"Error getting new releases: {e}")
+                return spoken_result(
+                    response="I had trouble getting the new release listings just now."
+                )
+
+            movies = results["results"]
+            if not movies:
+                return spoken_result(response=f"I couldn't find any {heading[2]}.")
+
+            self.search_result_mapping = {}
+            for i, m in enumerate(movies, 1):
+                self.search_result_mapping[i] = {
+                    "id": m["id"],
+                    "title": m["title"],
+                    "year": (m.get("release_date") or "")[:4],
+                }
+
+            response = (
+                f"Here are the {heading[2]}, most popular first:\n"
+                f"{spoken_title_list(movies)}\n"
+                "Which one would you like to know more about?"
+            )
+            result = spoken_result(response=response)
+            result.swml_user_event({
+                "type": "now_playing",
+                "data": {**results, "title": heading[0], "badge": heading[1]},
+            })
+            result.swml_change_step("browsing")
+            return result
+
         @self.tool(
             name="get_similar_content", 
             description="Find similar movies or TV shows to the current one",
@@ -2630,6 +2729,22 @@ class MovieAgent(AgentBase):
                     "title": "original_title.asc" if content_type == "movie" else "name.asc"
                 }
                 filters["sort_by"] = sort_map.get(args.get("sort_by", "popularity"), "popularity.desc")
+
+                # Newest first must stop at today: TMDB lists announced films
+                # years out, so an open-ended sort starts with titles dated
+                # 2031 and beyond that nobody can watch. Even capped, the
+                # newest entries are mostly unrated titles nobody has seen,
+                # hence a small vote floor too.
+                if args.get("sort_by") == "release_date":
+                    today = time.strftime("%Y-%m-%d")
+                    if content_type == "movie":
+                        filters["release_date_lte"] = today
+                    else:
+                        filters["first_air_date_lte"] = today
+                    filters["vote_count_gte"] = NEWEST_SORT_MIN_VOTES
+                # Ratings from a handful of votes top a rating sort at 10.0.
+                if args.get("sort_by") == "rating" or "min_rating" in args:
+                    filters["vote_count_gte"] = RATING_SORT_MIN_VOTES
                 
                 # Call appropriate discover method
                 if content_type == "movie":
@@ -2639,14 +2754,12 @@ class MovieAgent(AgentBase):
                 
                 if results["results"]:
                     # Build response
-                    item_list = []
                     self.search_result_mapping = {}
                     
                     for i, item in enumerate(results["results"][:15], 1):
                         if content_type == "movie":
                             year = item.get('release_date', '')[:4] if item.get('release_date') else ''
                             title = item['title']
-                            item_list.append(f"{i}. '{title}' ({year}) - {item['vote_average']:.1f}⭐")
                             self.search_result_mapping[i] = {
                                 "type": "movie",
                                 "id": item['id'],
@@ -2656,7 +2769,6 @@ class MovieAgent(AgentBase):
                         else:
                             year = item.get('first_air_date', '')[:4] if item.get('first_air_date') else ''
                             name = item['name']
-                            item_list.append(f"{i}. '{name}' ({year}) - {item['vote_average']:.1f}⭐")
                             self.search_result_mapping[i] = {
                                 "type": "tv",
                                 "id": item['id'],
@@ -2679,8 +2791,11 @@ class MovieAgent(AgentBase):
                     
                     filter_str = " ".join(filter_desc) if filter_desc else "matching your criteria"
                     
-                    response = f"I found {len(results['results'])} {'movies' if content_type == 'movie' else 'TV shows'} {filter_str}:\n\n"
-                    response += "\n".join(item_list)
+                    response = f"Here are {'movies' if content_type == 'movie' else 'TV shows'} {filter_str}:\n"
+                    if content_type == "movie":
+                        response += spoken_title_list(results["results"][:15])
+                    else:
+                        response += spoken_title_list(results["results"][:15], "name", "first_air_date")
                     response += "\n\nWhich one would you like to explore?"
                     
                     result = spoken_result(response=response)
