@@ -740,7 +740,8 @@ class MovieAgent(AgentBase):
                 "get_tv_details", "search_person", "get_trending", "get_trending_tv",
                 "get_movies_by_genre", "discover_content", "clear_display",
                 "add_to_watchlist", "get_new_releases",
-                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode"
+                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode",
+                "get_now_playing"
             ]) \
             .set_valid_steps([])
         
@@ -759,7 +760,8 @@ class MovieAgent(AgentBase):
                 "get_cast_crew", "get_similar_content", "get_videos",
                 "add_to_watchlist", "search_movie", "search_person",
                 "clear_display", "get_new_releases",
-                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode"
+                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode",
+                "get_trending", "get_trending_tv", "get_movies_by_genre", "get_now_playing", "discover_content", "multi_search", "search_tv"
             ]) \
             .set_valid_steps([])
         
@@ -779,7 +781,8 @@ class MovieAgent(AgentBase):
                 "get_cast_crew", "get_season_details", "get_similar_content",
                 "get_videos", "add_to_watchlist", "search_movie", "search_tv",
                 "search_person", "clear_display", "get_new_releases",
-                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode"
+                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode",
+                "get_trending", "get_trending_tv", "get_movies_by_genre", "get_now_playing", "discover_content", "multi_search"
             ]) \
             .set_valid_steps([])
         
@@ -797,7 +800,8 @@ class MovieAgent(AgentBase):
             .set_functions([
                 "get_movie_details", "search_movie", "search_person",
                 "clear_display", "get_new_releases",
-                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode"
+                "get_where_to_watch", "find_by_theme", "get_on_streaming_service", "get_franchise", "get_next_episode",
+                "get_trending", "get_trending_tv", "get_movies_by_genre", "get_now_playing", "discover_content", "multi_search", "search_tv"
             ]) \
             .set_valid_steps([])
         
@@ -1544,6 +1548,27 @@ class MovieAgent(AgentBase):
             top = found[0]
             return top["media_type"], top["id"], top.get("title") or top.get("name")
 
+        def show_details(result, content_type, content_id, details=None):
+            """Put a title's details page on screen, as get_movie_details and
+            get_tv_details do, when an answer is about a title that isn't the
+            one showing. Returns the details."""
+            if content_type == "tv":
+                details = details or self.tmdb.get_tv_details(content_id)
+                self.current_tv_id, self.current_movie_id = content_id, None
+            else:
+                details = details or self.tmdb.get_movie_details(content_id)
+                try:
+                    details["watch_providers"] = self.tmdb.get_watch_providers(content_id)
+                except Exception as e:
+                    logger.error(f"Error getting watch providers: {e}")
+                self.current_movie_id, self.current_tv_id = content_id, None
+            result.swml_user_event({"type": f"{content_type}_details", "data": details})
+            result.swml_change_step(f"{content_type}_details")
+            return details
+
+        def on_screen(content_type, content_id):
+            return content_id == (self.current_tv_id if content_type == "tv" else self.current_movie_id)
+
         def show_list(result, items, title, badge):
             """Put a list of titles on screen and remember their positions."""
             self.search_result_mapping = {}
@@ -1582,6 +1607,7 @@ class MovieAgent(AgentBase):
                 content_type, content_id, name = resolve_title(args.get("title"), args.get("content_type"))
                 if not content_id:
                     return spoken_result(response="Which movie or show would you like me to check?")
+                showing = on_screen(content_type, content_id)
                 if not name:
                     details = (self.tmdb.get_tv_details(content_id) if content_type == "tv"
                                else self.tmdb.get_movie_details(content_id))
@@ -1636,7 +1662,14 @@ class MovieAgent(AgentBase):
                 if in_theaters:
                     response = in_theaters + " " + response
             result = spoken_result(response=response)
-            if providers.get("providers"):
+            if not showing:
+                # Another title is on screen; its page would otherwise show
+                # this one's services.
+                try:
+                    show_details(result, content_type, content_id)
+                except Exception as e:
+                    logger.error(f"Error showing details: {e}")
+            elif providers.get("providers"):
                 result.swml_user_event({"type": "watch_providers", "data": providers})
             return result
 
@@ -1644,7 +1677,8 @@ class MovieAgent(AgentBase):
             name="find_by_theme",
             description=(
                 "Movies or TV shows about a subject or theme: 'movies about "
-                "time travel', 'heist films', 'shows about zombies'."
+                "time travel', 'heist films', 'shows about zombies'. Not for "
+                "age ratings like PG-13: use discover_content's certification."
             ),
             parameters={
                 "type": "object",
@@ -1660,6 +1694,11 @@ class MovieAgent(AgentBase):
             content_type = args.get("content_type") or "movie"
             if not theme:
                 return spoken_result(response="What subject would you like movies about?")
+            # "Rated PG-13" is an age rating, not a subject; TMDB has no
+            # keyword for it, so answer it as discover_content would.
+            rating = re.sub(r"(?i)^rated\s+|\s+(movies|films|shows)$", "", theme).upper().replace(" ", "-")
+            if content_type == "movie" and rating in ("G", "PG", "PG-13", "R", "NC-17"):
+                return discover_content({"content_type": "movie", "certification": rating}, raw_data)
             try:
                 keyword = self.tmdb.find_keyword(theme)
                 items = []
@@ -1823,7 +1862,13 @@ class MovieAgent(AgentBase):
                 response = f"{name} doesn't have a next episode scheduled yet."
             if last and not nxt:
                 response += f" The last one was {episode(last)}, on {spoken_date(last['air_date'])}."
-            return spoken_result(response=response)
+            result = spoken_result(response=response)
+            if not on_screen("tv", tv_id):
+                try:
+                    show_details(result, "tv", tv_id)
+                except Exception as e:
+                    logger.error(f"Error showing details: {e}")
+            return result
 
         @self.tool(
             name="get_similar_content", 
