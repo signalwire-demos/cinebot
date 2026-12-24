@@ -153,7 +153,8 @@ class TMDBClient:
             "status": info.get("status", ""),
             "production_companies": [
                 c["name"] for c in info.get("production_companies", [])[:3]
-            ]
+            ],
+            "collection": info.get("belongs_to_collection")
         }
         
         # Get content rating (MPAA rating for US)
@@ -394,16 +395,16 @@ class TMDBClient:
         self._set_cache(cache_key, results, ttl=604800)
         return results
     
-    def get_watch_providers(self, movie_id: int, country: str = "US") -> Dict[str, Any]:
-        """Get watch provider information for a movie"""
-        cache_key = self._get_cache_key("watch_providers", movie_id=movie_id, country=country)
+    def get_watch_providers(self, movie_id: int, country: str = "US", content_type: str = "movie") -> Dict[str, Any]:
+        """Get watch provider information for a movie, or a TV show with content_type="tv"."""
+        cache_key = self._get_cache_key("watch_providers", movie_id=movie_id, country=country, content_type=content_type)
         cached = self._get_cached(cache_key)
         if cached:
             return cached
         
         try:
-            movie = tmdb.Movies(movie_id)
-            providers = movie.watch_providers()
+            item = tmdb.TV(movie_id) if content_type == "tv" else tmdb.Movies(movie_id)
+            providers = item.watch_providers()
             
             country_data = providers.get("results", {}).get(country, {})
             
@@ -848,6 +849,10 @@ class TMDBClient:
             params["primary_release_date.gte"] = f"{filters['year_gte']}-01-01"
         if "year_lte" in filters:
             params["primary_release_date.lte"] = f"{filters['year_lte']}-12-31"
+        if "release_date_lte" in filters:
+            params["primary_release_date.lte"] = filters["release_date_lte"]
+        if "vote_count_gte" in filters:
+            params["vote_count.gte"] = filters["vote_count_gte"]
         if "genre_ids" in filters:
             params["with_genres"] = ",".join(map(str, filters["genre_ids"]))
         if "vote_average_gte" in filters:
@@ -881,6 +886,7 @@ class TMDBClient:
                     "overview": movie.get("overview", ""),
                     "poster_path": self.get_poster_url(movie.get("poster_path", "")),
                     "vote_average": movie.get("vote_average", 0),
+                    "vote_count": movie.get("vote_count", 0),
                     "popularity": movie.get("popularity", 0)
                 }
                 for movie in discover.results[:20]
@@ -915,6 +921,10 @@ class TMDBClient:
             params["air_date.gte"] = filters["air_date_gte"]
         if "air_date_lte" in filters:
             params["air_date.lte"] = filters["air_date_lte"]
+        if "first_air_date_lte" in filters:
+            params["first_air_date.lte"] = filters["first_air_date_lte"]
+        if "vote_count_gte" in filters:
+            params["vote_count.gte"] = filters["vote_count_gte"]
         if "genre_ids" in filters:
             params["with_genres"] = ",".join(map(str, filters["genre_ids"]))
         if "vote_average_gte" in filters:
@@ -943,6 +953,7 @@ class TMDBClient:
                     "overview": show.get("overview", ""),
                     "poster_path": self.get_poster_url(show.get("poster_path", "")),
                     "vote_average": show.get("vote_average", 0),
+                    "vote_count": show.get("vote_count", 0),
                     "popularity": show.get("popularity", 0)
                 }
                 for show in discover.results[:20]
@@ -1019,7 +1030,7 @@ class TMDBClient:
         if cached:
             return cached
         
-        collection = tmdb.Collection(collection_id)
+        collection = tmdb.Collections(collection_id)
         info = collection.info()
         
         results = {
@@ -1111,12 +1122,83 @@ class TMDBClient:
                 "backdrop_path": self.get_poster_url(movie.get("backdrop_path", ""), "w1280"),
                 "overview": movie.get("overview", ""),
                 "vote_average": movie.get("vote_average", 0),
+                "vote_count": movie.get("vote_count", 0),
                 "popularity": movie.get("popularity", 0)
             })
-        
+
         self._set_cache(cache_key, results, ttl=3600)  # 1 hour cache for current releases
         return results
-    
+
+    # Release windows for get_new_releases, in days.
+    NEW_RELEASE_DAYS = 30       # released in the region within this many days
+    NEW_RELEASE_FIRST_DAYS = 45  # and first released anywhere within this many
+    UPCOMING_DAYS = 30
+
+    def get_new_releases(self, where: str = "theaters", region: str = "US") -> Dict[str, Any]:
+        """Movies just released in theaters or to streaming, or coming soon.
+
+        Uses discover/movie with the region's release dates. The
+        primary_release_date floor matters: TMDB counts re-releases as
+        theatrical releases, so without it a December query returns holiday
+        classics from 2004 next to this month's films. The vote floor drops
+        titles almost nobody has seen; upcoming films have no votes yet, so
+        that mode has none.
+        """
+        cache_key = self._get_cache_key("new_releases", where=where, region=region,
+                                        day=datetime.now().strftime("%Y-%m-%d"))
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        today = datetime.now().date()
+        params = {"region": region, "sort_by": "popularity.desc",
+                  "include_adult": "false", "language": "en-US"}
+        if where == "upcoming":
+            minimum = today + timedelta(days=1)
+            maximum = today + timedelta(days=self.UPCOMING_DAYS)
+            params.update({
+                "with_release_type": "2|3",
+                "primary_release_date.gte": (today - timedelta(days=self.NEW_RELEASE_DAYS)).isoformat(),
+            })
+        else:
+            minimum = today - timedelta(days=self.NEW_RELEASE_DAYS)
+            maximum = today
+            params["vote_count.gte"] = 10
+            if where == "streaming":
+                # Digital release: new to rent, buy or stream, whenever it
+                # was in theaters.
+                params["with_release_type"] = "4"
+            else:
+                params["with_release_type"] = "2|3"
+                params["primary_release_date.gte"] = (today - timedelta(days=self.NEW_RELEASE_FIRST_DAYS)).isoformat()
+        params["release_date.gte"] = minimum.isoformat()
+        params["release_date.lte"] = maximum.isoformat()
+
+        discover = tmdb.Discover()
+        discover.movie(**params)
+
+        results = {
+            "results": [
+                {
+                    "id": movie["id"],
+                    "title": movie["title"],
+                    "release_date": movie.get("release_date", ""),
+                    "poster_path": self.get_poster_url(movie.get("poster_path", "")),
+                    "backdrop_path": self.get_poster_url(movie.get("backdrop_path", ""), "w1280"),
+                    "overview": movie.get("overview", ""),
+                    "vote_average": movie.get("vote_average", 0),
+                    "vote_count": movie.get("vote_count", 0),
+                    "popularity": movie.get("popularity", 0)
+                }
+                for movie in discover.results[:20]
+            ],
+            "dates": {"minimum": minimum.isoformat(), "maximum": maximum.isoformat()},
+            "total_results": discover.total_results,
+        }
+
+        self._set_cache(cache_key, results, ttl=3600)
+        return results
+
     def get_recommendations(self, content_id: int, content_type: str = "movie") -> Dict[str, Any]:
         """Get ML-based recommendations (better than similar)"""
         cache_key = self._get_cache_key(f"{content_type}_recommendations", content_id=content_id)
@@ -1173,6 +1255,8 @@ class TMDBClient:
         
         results = {
             "id": tv_id,
+            "name": info.get("name", ""),
+            "status": info.get("status", ""),
             "next_episode": None,
             "last_episode": None
         }
@@ -1279,3 +1363,130 @@ class TMDBClient:
         
         self._set_cache(cache_key, results, ttl=3600)  # 1 hour cache
         return results
+
+    # ============= THEMES, STREAMING SERVICES, FRANCHISES =============
+
+    def find_keyword(self, theme: str) -> Optional[Dict[str, Any]]:
+        """The TMDB keyword for a theme like "time travel" or "heists".
+
+        Keyword search ranks loosely ("dinosaurs" returns "dinosauri" first),
+        so an exact name match wins, then the singular, then TMDB's first.
+        """
+        cache_key = self._get_cache_key("find_keyword", theme=theme.lower())
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        search = tmdb.Search()
+        search.keyword(query=theme)
+        found = search.results or []
+        if not found:
+            return None
+        wanted = theme.strip().lower()
+        singular = wanted[:-1] if wanted.endswith("s") else wanted
+        match = (next((k for k in found if k["name"].lower() == wanted), None)
+                 or next((k for k in found if k["name"].lower() == singular), None)
+                 or found[0])
+        keyword = {"id": match["id"], "name": match["name"]}
+        self._set_cache(cache_key, keyword, ttl=604800)
+        return keyword
+
+    # Spoken names for the services people ask for most, mapped to TMDB's
+    # US provider ids. TMDB lists many variants of each (the Amazon channel,
+    # the with-ads plan, the store), and the plain service is what callers mean.
+    PROVIDER_ALIASES = {
+        "netflix": 8, "amazon": 9, "prime": 9, "prime video": 9,
+        "amazon prime": 9, "amazon prime video": 9, "hulu": 15,
+        "disney": 337, "disney plus": 337, "disney+": 337,
+        "max": 1899, "hbo": 1899, "hbo max": 1899,
+        "apple": 350, "apple tv": 350, "apple tv plus": 350, "apple tv+": 350,
+        "paramount": 2303, "paramount plus": 2303, "paramount+": 2303,
+        "peacock": 386,
+    }
+
+    def find_watch_provider(self, name: str, region: str = "US") -> Optional[Dict[str, Any]]:
+        """A streaming service by spoken name: {"id", "name"}, or None."""
+        cache_key = self._get_cache_key("find_watch_provider", name=name.lower(), region=region)
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        listing = tmdb.WatchProviders().movie(watch_region=region).get("results", [])
+        by_id = {p["provider_id"]: p["provider_name"] for p in listing}
+        wanted = name.strip().lower()
+        provider_id = self.PROVIDER_ALIASES.get(wanted)
+        if provider_id is None:
+            # Otherwise the closest plain listing: an exact name, then one
+            # starting with what was said, skipping channel and store variants.
+            plain = [p for p in listing
+                     if not any(w in p["provider_name"].lower() for w in ("channel", "store", "with ads", "kids"))]
+            match = (next((p for p in plain if p["provider_name"].lower() == wanted), None)
+                     or next((p for p in plain if p["provider_name"].lower().startswith(wanted)), None))
+            provider_id = match["provider_id"] if match else None
+        if provider_id is None or provider_id not in by_id:
+            return None
+        provider = {"id": provider_id, "name": by_id[provider_id]}
+        self._set_cache(cache_key, provider, ttl=604800)
+        return provider
+
+    def discover_list(self, content_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """discover/movie or discover/tv, as a uniform list the agent and the
+        screen can both use: every item has "title" and "release_date", TV
+        shows included."""
+        cache_key = self._get_cache_key(f"discover_list_{content_type}", **params)
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        discover = tmdb.Discover()
+        query = {"include_adult": "false", "language": "en-US", "sort_by": "popularity.desc", **params}
+        if content_type == "tv":
+            discover.tv(**query)
+        else:
+            discover.movie(**query)
+
+        results = {
+            "results": [
+                {
+                    "id": item["id"],
+                    "media_type": content_type,
+                    "title": item.get("title") or item.get("name", ""),
+                    "release_date": item.get("release_date") or item.get("first_air_date", ""),
+                    "poster_path": self.get_poster_url(item.get("poster_path", "")),
+                    "backdrop_path": self.get_poster_url(item.get("backdrop_path", ""), "w1280"),
+                    "overview": item.get("overview", ""),
+                    "vote_average": item.get("vote_average", 0),
+                    "vote_count": item.get("vote_count", 0),
+                    "popularity": item.get("popularity", 0),
+                }
+                for item in discover.results[:20]
+            ],
+            "total_results": discover.total_results,
+        }
+        self._set_cache(cache_key, results, ttl=3600)
+        return results
+
+    def get_us_release_dates(self, movie_id: int) -> Dict[str, Optional[str]]:
+        """A movie's US theatrical and digital release dates (YYYY-MM-DD).
+
+        theatrical is the wide release (type 3) if TMDB has one, otherwise
+        the limited release (type 2); premieres and festivals don't count.
+        digital is the release to rent, buy or stream (type 4). Either may
+        be None.
+        """
+        cache_key = self._get_cache_key("us_release_dates", movie_id=movie_id)
+        cached = self._get_cached(cache_key)
+        if cached:
+            return cached
+
+        countries = tmdb.Movies(movie_id).release_dates().get("results", [])
+        us = next((c for c in countries if c.get("iso_3166_1") == "US"), {})
+
+        def first(release_type):
+            dates = sorted(r["release_date"][:10] for r in us.get("release_dates", [])
+                           if r.get("type") == release_type and r.get("release_date"))
+            return dates[0] if dates else None
+
+        result = {"theatrical": first(3) or first(2), "digital": first(4)}
+        self._set_cache(cache_key, result, ttl=86400)
+        return result

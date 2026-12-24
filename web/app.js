@@ -818,7 +818,8 @@ function displayNowPlaying(data) {
     // Then display now playing movies
     hideAllSections();
     elements.searchResults.classList.remove('hidden');
-    elements.searchTitle.textContent = 'Now Playing in Theaters';
+    // get_new_releases reuses this view and names its own list.
+    elements.searchTitle.textContent = data.title || 'Now Playing in Theaters';
     elements.moviesGrid.innerHTML = '';
     elements.moviesGrid.className = 'movies-grid'; // Reset class name
     
@@ -838,7 +839,7 @@ function displayNowPlaying(data) {
             // Add "In Theaters" badge
             const badge = document.createElement('div');
             badge.className = 'in-theaters-badge';
-            badge.textContent = 'In Theaters';
+            badge.textContent = data.badge || 'In Theaters';
             card.appendChild(badge);
             
             elements.moviesGrid.appendChild(card);
